@@ -308,3 +308,24 @@ func TestWakeWithoutADeleteGoesLive(t *testing.T) {
 		t.Fatal("not live after wake")
 	}
 }
+
+// The other refLock paths that start a container (start, reboot, reset,
+// restore, the restart after a backup) end in the same guard as the wake.
+func TestStartThatFinishesDuringADeleteDiscardsItsContainer(t *testing.T) {
+	rt := newSlowBoot(false)
+	m, st, root := provisionTestManager(t, rt)
+	putSleepingWorkload(t, st, root, "a")
+
+	done := make(chan error, 1)
+	go func() { done <- m.StartWorkload(context.Background(), "a") }()
+	<-rt.started
+	m.markDeleting("a")
+	close(rt.release)
+	if err := <-done; !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("start err = %v, want not found", err)
+	}
+	if c := rt.running(); len(c) != 0 || m.isLive("a") {
+		t.Fatalf("containers %v, live %v", c, m.isLive("a"))
+	}
+	m.unmarkDeleting("a")
+}

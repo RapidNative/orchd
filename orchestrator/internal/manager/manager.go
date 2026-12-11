@@ -923,8 +923,10 @@ func (m *Manager) rebootWorkload(ctx context.Context, w *store.Workload) error {
 		_ = m.store.SetWorkloadState(w.ID, runtime.StateFailed)
 		return fmt.Errorf("reboot: %w", err)
 	}
+	if !m.goLiveUnlessDeleted(w, inst.Addr, "reboot") {
+		return fmt.Errorf("reboot %s: deleted while it booted: %w", w.ID, store.ErrNotFound)
+	}
 	_ = m.store.SetWorkloadState(w.ID, runtime.StateRunning)
-	m.markLive(w.ID, inst.Addr)
 	return nil
 }
 
@@ -977,8 +979,10 @@ func (m *Manager) StartWorkload(ctx context.Context, workloadID string) error {
 		_ = m.store.SetWorkloadState(workloadID, runtime.StateFailed)
 		return fmt.Errorf("start: %w", err)
 	}
+	if !m.goLiveUnlessDeleted(w, inst.Addr, "start") {
+		return fmt.Errorf("start %s: deleted while it booted: %w", workloadID, store.ErrNotFound)
+	}
 	_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
-	m.markLive(workloadID, inst.Addr)
 	m.emit("workload.started", w.ProjectID, workloadID, "")
 	return nil
 }
@@ -1552,9 +1556,7 @@ func (m *Manager) EnsureRunning(ctx context.Context, workloadID string) (string,
 	}
 	// A delete that ran while this wake booted has already stopped the
 	// container it knew about; this one started after (provision_cancel.go).
-	if !m.markLiveUnlessDeleted(workloadID, inst.Addr) {
-		log.Printf("wake %s: deleted while it booted; removing its container", workloadID)
-		m.discardBoot(w)
+	if !m.goLiveUnlessDeleted(w, inst.Addr, "wake") {
 		return "", fmt.Errorf("wake %s: deleted while it booted: %w", workloadID, store.ErrNotFound)
 	}
 	_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
@@ -2004,9 +2006,8 @@ func (m *Manager) BackupWorkload(ctx context.Context, workloadID string) (backup
 	b, err := bk.Create(workloadID, w.DataDir, deltaBackupExclude)
 
 	if wasRunning {
-		if inst, e := m.rt.Start(ctx, m.specFor(w)); e == nil {
+		if inst, e := m.rt.Start(ctx, m.specFor(w)); e == nil && m.goLiveUnlessDeleted(w, inst.Addr, "restart after backup") {
 			_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
-			m.markLive(workloadID, inst.Addr)
 		}
 	}
 	if err != nil {
@@ -2118,8 +2119,10 @@ func (m *Manager) ResetWorkload(ctx context.Context, workloadID string, delta ma
 		_ = m.store.SetWorkloadState(workloadID, runtime.StateFailed)
 		return fmt.Errorf("boot after reset: %w", err)
 	}
+	if !m.goLiveUnlessDeleted(w, inst.Addr, "boot after reset") {
+		return fmt.Errorf("boot after reset %s: deleted while it booted: %w", workloadID, store.ErrNotFound)
+	}
 	_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
-	m.markLive(workloadID, inst.Addr)
 	m.emit("workload.reset", w.ProjectID, workloadID, "")
 	return nil
 }
@@ -2203,8 +2206,10 @@ func (m *Manager) RestoreWorkloadWith(ctx context.Context, workloadID, backupID 
 		_ = m.store.SetWorkloadState(workloadID, runtime.StateFailed)
 		return fmt.Errorf("boot after restore: %w", err)
 	}
+	if !m.goLiveUnlessDeleted(w, inst.Addr, "boot after restore") {
+		return fmt.Errorf("boot after restore %s: deleted while it booted: %w", workloadID, store.ErrNotFound)
+	}
 	_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
-	m.markLive(workloadID, inst.Addr)
 	m.emit("backup.restored", w.ProjectID, workloadID, backupID)
 	return nil
 }

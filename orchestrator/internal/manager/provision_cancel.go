@@ -140,6 +140,21 @@ func (m *Manager) markLiveUnlessDeleted(id, addr string) bool {
 	return true
 }
 
+// goLiveUnlessDeleted is the end of every path that (re)starts a workload's
+// container under its refLock (wake, start, reboot, reset, restore, the restart
+// after a backup): deletes don't take that lock, so any of them can finish
+// after a delete stopped the container it knew about. It marks the instance
+// live, or, when the workload is being deleted or gone, removes the container
+// and reports false.
+func (m *Manager) goLiveUnlessDeleted(w *store.Workload, addr, what string) bool {
+	if m.markLiveUnlessDeleted(w.ID, addr) {
+		return true
+	}
+	log.Printf("%s %s: deleted while it booted; removing its container", what, w.ID)
+	m.discardBoot(w)
+	return false
+}
+
 // discardBoot removes the container a boot or wake started for a workload
 // that is being deleted. When the delete has already finished, it also
 // reclaims the data dir the boot re-created (Create makes it) and the project
