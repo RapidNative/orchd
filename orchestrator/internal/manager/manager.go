@@ -58,6 +58,12 @@ type Manager struct {
 	live      map[string]*liveInstance // workloadID -> running instance
 	refLocks  map[string]*sync.Mutex   // per-workload wake serialization
 	hostLocks map[string]*sync.Mutex   // per-host reprovision-on-miss serialization
+	// provisions holds each in-flight first boot so a delete can cancel it
+	// (provision_cancel.go).
+	provisions map[string]*provisionRun
+	// deleting counts the deletes in progress per workload; a wake or boot that
+	// finishes meanwhile discards its container instead of going live.
+	deleting map[string]int
 	// hosts the reprovision receiver answered 404 for, and when (reprovision.go)
 	unknownHosts map[string]time.Time
 	wakeChecks   map[string]*wakeCheck // project@latest-image -> the wake check asked for it (wake_check.go)
@@ -181,6 +187,8 @@ func New(cfg config.Config, st store.Store, rt runtime.Runtime) *Manager {
 		mem:             events.NewMemorySink(500),
 		live:            make(map[string]*liveInstance),
 		refLocks:        make(map[string]*sync.Mutex),
+		provisions:      make(map[string]*provisionRun),
+		deleting:        make(map[string]int),
 		hostLocks:       make(map[string]*sync.Mutex),
 		unknownHosts:    make(map[string]time.Time),
 		wakeChecks:      make(map[string]*wakeCheck),
@@ -915,8 +923,10 @@ func (m *Manager) rebootWorkload(ctx context.Context, w *store.Workload) error {
 		_ = m.store.SetWorkloadState(w.ID, runtime.StateFailed)
 		return fmt.Errorf("reboot: %w", err)
 	}
+	if !m.goLiveUnlessDeleted(w, inst.Addr, "reboot") {
+		return fmt.Errorf("reboot %s: deleted while it booted: %w", w.ID, store.ErrNotFound)
+	}
 	_ = m.store.SetWorkloadState(w.ID, runtime.StateRunning)
-	m.markLive(w.ID, inst.Addr)
 	return nil
 }
 
@@ -969,8 +979,10 @@ func (m *Manager) StartWorkload(ctx context.Context, workloadID string) error {
 		_ = m.store.SetWorkloadState(workloadID, runtime.StateFailed)
 		return fmt.Errorf("start: %w", err)
 	}
+	if !m.goLiveUnlessDeleted(w, inst.Addr, "start") {
+		return fmt.Errorf("start %s: deleted while it booted: %w", workloadID, store.ErrNotFound)
+	}
 	_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
-	m.markLive(workloadID, inst.Addr)
 	m.emit("workload.started", w.ProjectID, workloadID, "")
 	return nil
 }
@@ -1249,7 +1261,7 @@ func (m *Manager) CreateProject(ctx context.Context, name, regionID string, spec
 		created = append(created, w)
 	}
 	for _, w := range created {
-		go m.provision(w.ID)
+		m.startProvision(w.ID)
 	}
 	m.emit("project.created", proj.ID, "", name)
 	return proj, created, nil
@@ -1266,7 +1278,7 @@ func (m *Manager) AddWorkload(ctx context.Context, projectID string, ws Workload
 	// template workspace, an image pull, tinbase initdb) doesn't block the create
 	// call. The workload starts "provisioning" and flips to running/failed; the
 	// admin polls state. Synchronous errors in registration still return.
-	go m.provision(w.ID)
+	m.startProvision(w.ID)
 	return m.store.GetWorkload(w.ID)
 }
 
@@ -1414,24 +1426,39 @@ func (m *Manager) materializeWorkload(w *store.Workload, delta map[string][]byte
 }
 
 // provision boots a freshly-created workload in the background, updating its
-// state to running or failed. Serialized per workload via refLock.
-func (m *Manager) provision(workloadID string) {
+// state to running or failed. Serialized per workload via refLock. ctx is
+// cancelled when the workload is deleted mid-boot (startProvision).
+func (m *Manager) provision(ctx context.Context, workloadID string) {
 	rl := m.refLock(workloadID)
 	rl.Lock()
 	defer rl.Unlock()
+	if ctx.Err() != nil {
+		return // deleted while waiting for the lock
+	}
 	w, err := m.store.GetWorkload(workloadID)
 	if err != nil {
 		return // deleted before provisioning ran
 	}
-	inst, err := m.rt.Create(context.Background(), m.specFor(w))
+	inst, err := m.rt.Create(ctx, m.specFor(w))
+	if ctx.Err() != nil {
+		// Deleted mid-boot. docker may have created the container before the
+		// CLI was killed, or the boot may have finished just now: remove it,
+		// and record nothing for a workload that is going away.
+		log.Printf("provision %s: cancelled, the workload is being deleted", workloadID)
+		m.discardBoot(w)
+		return
+	}
 	if err != nil {
 		log.Printf("provision %s: %v", workloadID, err)
 		_ = m.store.SetWorkloadState(workloadID, runtime.StateFailed)
 		m.emit("workload.failed", w.ProjectID, workloadID, err.Error())
 		return
 	}
+	if !m.markLiveUnlessDeleted(workloadID, inst.Addr) {
+		m.discardBoot(w)
+		return
+	}
 	_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
-	m.markLive(workloadID, inst.Addr)
 }
 
 // AddRoute attaches an additional hostname to a workload (e.g. a custom domain).
@@ -1520,12 +1547,19 @@ func (m *Manager) EnsureRunning(ctx context.Context, workloadID string) (string,
 		}
 	}
 
+	if m.isDeleting(workloadID) {
+		return "", fmt.Errorf("wake %s: being deleted: %w", workloadID, store.ErrNotFound)
+	}
 	inst, err := m.rt.Start(ctx, m.specFor(w))
 	if err != nil {
 		return "", fmt.Errorf("wake %s: %w", workloadID, err)
 	}
+	// A delete that ran while this wake booted has already stopped the
+	// container it knew about; this one started after (provision_cancel.go).
+	if !m.goLiveUnlessDeleted(w, inst.Addr, "wake") {
+		return "", fmt.Errorf("wake %s: deleted while it booted: %w", workloadID, store.ErrNotFound)
+	}
 	_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
-	m.markLive(workloadID, inst.Addr)
 	m.noteProjectActivity(w.ProjectID, true) // refresh LRU clock on wake
 	return inst.Addr, nil
 }
@@ -1650,6 +1684,15 @@ func (m *Manager) DeleteProject(ctx context.Context, projectID string) error {
 		return err
 	}
 	workloads := m.store.ListWorkloads(projectID)
+	// Cancel boots still in flight before Stop, or they start their
+	// containers after it (provision_cancel.go).
+	ids := make([]string, 0, len(workloads))
+	for _, w := range workloads {
+		ids = append(ids, w.ID)
+	}
+	m.markDeleting(ids...)
+	defer m.unmarkDeleting(ids...)
+	m.cancelProvisions(ids...)
 	for _, w := range workloads {
 		_ = m.rt.Stop(ctx, w.ID)
 		m.forget(w.ID)
@@ -1682,6 +1725,9 @@ func (m *Manager) DeleteWorkload(ctx context.Context, workloadID string) error {
 	if err != nil {
 		return err
 	}
+	m.markDeleting(workloadID) // a wake that finishes from here on discards its container
+	defer m.unmarkDeleting(workloadID)
+	m.cancelProvisions(workloadID) // before Stop, or a boot in flight starts its container after it
 	_ = m.rt.Stop(ctx, workloadID)
 	m.forget(workloadID)
 	// Drop driver-side volumes too (the docker deps volume); suspend keeps
@@ -1960,9 +2006,8 @@ func (m *Manager) BackupWorkload(ctx context.Context, workloadID string) (backup
 	b, err := bk.Create(workloadID, w.DataDir, deltaBackupExclude)
 
 	if wasRunning {
-		if inst, e := m.rt.Start(ctx, m.specFor(w)); e == nil {
+		if inst, e := m.rt.Start(ctx, m.specFor(w)); e == nil && m.goLiveUnlessDeleted(w, inst.Addr, "restart after backup") {
 			_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
-			m.markLive(workloadID, inst.Addr)
 		}
 	}
 	if err != nil {
@@ -2074,8 +2119,10 @@ func (m *Manager) ResetWorkload(ctx context.Context, workloadID string, delta ma
 		_ = m.store.SetWorkloadState(workloadID, runtime.StateFailed)
 		return fmt.Errorf("boot after reset: %w", err)
 	}
+	if !m.goLiveUnlessDeleted(w, inst.Addr, "boot after reset") {
+		return fmt.Errorf("boot after reset %s: deleted while it booted: %w", workloadID, store.ErrNotFound)
+	}
 	_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
-	m.markLive(workloadID, inst.Addr)
 	m.emit("workload.reset", w.ProjectID, workloadID, "")
 	return nil
 }
@@ -2159,8 +2206,10 @@ func (m *Manager) RestoreWorkloadWith(ctx context.Context, workloadID, backupID 
 		_ = m.store.SetWorkloadState(workloadID, runtime.StateFailed)
 		return fmt.Errorf("boot after restore: %w", err)
 	}
+	if !m.goLiveUnlessDeleted(w, inst.Addr, "boot after restore") {
+		return fmt.Errorf("boot after restore %s: deleted while it booted: %w", workloadID, store.ErrNotFound)
+	}
 	_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
-	m.markLive(workloadID, inst.Addr)
 	m.emit("backup.restored", w.ProjectID, workloadID, backupID)
 	return nil
 }
