@@ -329,3 +329,78 @@ func TestStartThatFinishesDuringADeleteDiscardsItsContainer(t *testing.T) {
 	}
 	m.unmarkDeleting("a")
 }
+
+func TestProvisionConcurrencyQueuesBootsAndADeletedQueuedBootNeverStarts(t *testing.T) {
+	rt := newSlowBoot(true)
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	m := New(config.Config{DataRoot: root, ProvisionConcurrency: 2}, st, rt)
+	_ = st.PutProject(&store.Project{ID: "p"})
+	ids := []string{"a", "b", "c", "d", "e"}
+	for _, id := range ids {
+		_ = st.PutWorkload(&store.Workload{ID: id, ProjectID: "p", Type: runtime.WorkloadRapidNativeDev, DataDir: filepath.Join(root, "projects", "p", id)})
+		m.startProvision(id)
+	}
+	started := map[string]bool{}
+	for len(started) < 2 {
+		select {
+		case id := <-rt.started:
+			started[id] = true
+		case <-time.After(5 * time.Second):
+			t.Fatal("first two boots never started")
+		}
+	}
+	select {
+	case id := <-rt.started:
+		t.Fatalf("a third boot (%s) started past the cap of 2", id)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// Delete one that is still queued: it must never reach docker.
+	var queued string
+	for _, id := range ids {
+		if !started[id] {
+			queued = id
+			break
+		}
+	}
+	if err := m.DeleteWorkload(context.Background(), queued); err != nil {
+		t.Fatal(err)
+	}
+
+	close(rt.release)
+	waitNoProvisions(t, m)
+	for len(rt.started) > 0 {
+		started[<-rt.started] = true
+	}
+	if started[queued] {
+		t.Fatalf("deleted queued workload %s was booted", queued)
+	}
+	if len(started) != 4 {
+		t.Fatalf("booted %v, want the 4 not deleted", started)
+	}
+	for id := range started {
+		if w, err := st.GetWorkload(id); err != nil || w.State != runtime.StateRunning {
+			t.Fatalf("%s: %+v %v", id, w, err)
+		}
+	}
+}
+
+func TestProvisionConcurrencyZeroMeansNoCap(t *testing.T) {
+	m := New(config.Config{DataRoot: t.TempDir()}, mustStore(t), runtime.NewMockDriver())
+	if m.bootSlots != nil {
+		t.Fatal("ProvisionConcurrency 0 should leave boots uncapped")
+	}
+}
+
+func mustStore(t *testing.T) store.Store {
+	t.Helper()
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}

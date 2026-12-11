@@ -225,6 +225,14 @@ type Config struct {
 	// 0 turns the check off.
 	WakeHookTimeout time.Duration
 
+	// ProvisionConcurrency caps how many first boots (provision: docker run of a
+	// newly created workload, then waiting for it to answer) run at once; the
+	// rest queue. 80 at once (20 projects created together) saturated the
+	// staging box's disk and stalled live tenants for minutes; 40 was fine
+	// (load test 2026-12-10). Wakes of existing workloads are not capped: a
+	// user is waiting on those. 0 means no cap.
+	ProvisionConcurrency int
+
 	// LRU eviction reaper (gated on Settings.LRUKeepMax > 0). LRUInterval is how
 	// often it runs; LRUMinAge is a floor — a project active within this window is
 	// never evicted regardless of rank; LRUBatch caps evictions per tick so a
@@ -341,6 +349,7 @@ func Load() Config {
 		LRUInterval:            envDuration("ORCHD_LRU_INTERVAL", 5*time.Minute),
 		LRUMinAge:              envDuration("ORCHD_LRU_MIN_AGE", 24*time.Hour),
 		LRUBatch:               envInt("ORCHD_LRU_BATCH", 25),
+		ProvisionConcurrency:   envInt("ORCHD_PROVISION_CONCURRENCY", 16),
 		LRUActivityCoalesce:    envDuration("ORCHD_LRU_ACTIVITY_COALESCE", 10*time.Minute),
 		StateDSN:               env("ORCHD_STATE_DSN", ""),
 		StateSQLite:            env("ORCHD_STATE_SQLITE", ""),
