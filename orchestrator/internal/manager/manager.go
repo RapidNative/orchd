@@ -64,6 +64,9 @@ type Manager struct {
 	// deleting counts the deletes in progress per workload; a wake or boot that
 	// finishes meanwhile discards its container instead of going live.
 	deleting map[string]int
+	// bootSlots bounds concurrent first boots (cfg.ProvisionConcurrency); nil
+	// when uncapped.
+	bootSlots chan struct{}
 	// hosts the reprovision receiver answered 404 for, and when (reprovision.go)
 	unknownHosts map[string]time.Time
 	wakeChecks   map[string]*wakeCheck // project@latest-image -> the wake check asked for it (wake_check.go)
@@ -195,6 +198,9 @@ func New(cfg config.Config, st store.Store, rt runtime.Runtime) *Manager {
 		activityPersist: make(map[string]time.Time),
 		unowned:         make(map[string]time.Time),
 		backupRuns:      newBackupRuns(),
+	}
+	if cfg.ProvisionConcurrency > 0 {
+		m.bootSlots = make(chan struct{}, cfg.ProvisionConcurrency)
 	}
 	m.applyBackupSettings() // build the backup store from persisted settings (or default)
 	m.applyWebhookSettings()
@@ -1439,6 +1445,11 @@ func (m *Manager) provision(ctx context.Context, workloadID string) {
 	if err != nil {
 		return // deleted before provisioning ran
 	}
+	release, ok := m.acquireBootSlot(ctx, workloadID)
+	if !ok {
+		return // deleted while queued for a slot; nothing was started
+	}
+	defer release()
 	inst, err := m.rt.Create(ctx, m.specFor(w))
 	if ctx.Err() != nil {
 		// Deleted mid-boot. docker may have created the container before the

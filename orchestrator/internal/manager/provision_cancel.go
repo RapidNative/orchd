@@ -172,3 +172,23 @@ func (m *Manager) discardBoot(w *store.Workload) {
 		_ = os.Remove(parent) // the project dir, only when now empty
 	}
 }
+
+// acquireBootSlot waits for one of cfg.ProvisionConcurrency first-boot slots.
+// ok is false when ctx ends first (the workload was deleted while queued).
+func (m *Manager) acquireBootSlot(ctx context.Context, workloadID string) (release func(), ok bool) {
+	if m.bootSlots == nil {
+		return func() {}, true
+	}
+	select {
+	case m.bootSlots <- struct{}{}:
+		return func() { <-m.bootSlots }, true
+	default:
+	}
+	log.Printf("provision %s: %d boots in flight, queued for a slot", workloadID, cap(m.bootSlots))
+	select {
+	case m.bootSlots <- struct{}{}:
+		return func() { <-m.bootSlots }, true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
