@@ -378,23 +378,46 @@ func (m *Manager) dailyDump(ctx context.Context, w *store.Workload) error {
 	return nil
 }
 
-// ensureExportDir creates the data dir's .tinbase/, owned like the data dir so
-// the export container's user can write there. Best-effort: the export reports
-// what still fails.
+// ensureExportDir makes sure the data dir's .tinbase/ exists and is owned like
+// the data dir, so the export container's user can write the archive there.
+// An existing dir is repaired too: databases set up before this ran have a
+// root-owned .tinbase/ (orchd runs as root), and their offline export failed
+// on every attempt with "Cannot open: Permission denied", so LRU eviction
+// skipped them forever and the staging box sat above its cap (2026-12).
+// Best-effort: the export reports what still fails.
 func ensureExportDir(dataDir string) {
 	dir := filepath.Join(dataDir, filepath.Dir(dumpExportFile))
-	if _, err := os.Stat(dir); err == nil {
-		return
-	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
 	}
-	if fi, err := os.Stat(dataDir); err == nil {
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-			_ = os.Chown(dir, int(st.Uid), int(st.Gid))
-		}
+	uid, gid, ok := fileOwner(dataDir)
+	if !ok {
+		return
+	}
+	if du, dg, ok := fileOwner(dir); ok && du == uid && dg == gid {
+		return
+	}
+	if err := chownPath(dir, uid, gid); err != nil {
+		log.Printf("export dir %s: chown to %d:%d: %v", dir, uid, gid, err)
 	}
 }
+
+// fileOwner and chownPath are variables so tests can stand in for a root-owned
+// dir without running as root.
+var (
+	fileOwner = func(p string) (uid, gid int, ok bool) {
+		fi, err := os.Stat(p)
+		if err != nil {
+			return 0, 0, false
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			return 0, 0, false
+		}
+		return int(st.Uid), int(st.Gid), true
+	}
+	chownPath = os.Chown
+)
 
 // neverSetUp: the export ran, but tinbase never bootstrapped this database (its
 // first boot failed), so no migration, seed or app write ever reached it.
