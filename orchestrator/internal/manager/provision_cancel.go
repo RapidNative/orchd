@@ -3,7 +3,13 @@ package manager
 import (
 	"context"
 	"log"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
+
+	"github.com/tinbase/tinbase-cloud/orchestrator/internal/runtime"
+	"github.com/tinbase/tinbase-cloud/orchestrator/internal/store"
 )
 
 // A workload's first boot runs in the background (provision) and can take
@@ -82,5 +88,72 @@ func (m *Manager) cancelProvisions(workloadIDs ...string) {
 			log.Printf("delete: %d boot(s) did not stop within %s; deleting anyway", len(runs), provisionCancelWait)
 			return
 		}
+	}
+}
+
+// A gateway wake (EnsureRunning) races a delete the same way, over a shorter
+// window: it can be inside rt.Start when the delete stops the container, and
+// then start one the delete never sees. Deletes mark their workloads first;
+// a wake or boot that finishes while a delete runs, or after it removed the
+// workload, discards its container instead of going live.
+
+func (m *Manager) markDeleting(ids ...string) {
+	m.mu.Lock()
+	for _, id := range ids {
+		m.deleting[id]++
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) unmarkDeleting(ids ...string) {
+	m.mu.Lock()
+	for _, id := range ids {
+		if m.deleting[id]--; m.deleting[id] <= 0 {
+			delete(m.deleting, id)
+		}
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) isDeleting(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.deleting[id] > 0
+}
+
+// markLiveUnlessDeleted marks a freshly started instance live, unless its
+// workload is being deleted or already gone. The deleting check and the live
+// entry share m.mu, so a delete that marks after this either sees the entry
+// (and forgets it, after stopping the container) or this sees the mark.
+func (m *Manager) markLiveUnlessDeleted(id, addr string) bool {
+	if _, err := m.store.GetWorkload(id); err != nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.deleting[id] > 0 {
+		return false
+	}
+	now := time.Now()
+	m.live[id] = &liveInstance{addr: addr, lastSeen: now, startedAt: now}
+	delete(m.unowned, id)
+	return true
+}
+
+// discardBoot removes the container a boot or wake started for a workload
+// that is being deleted. When the delete has already finished, it also
+// reclaims the data dir the boot re-created (Create makes it) and the project
+// dir if that is now empty; otherwise the delete reclaims them itself.
+func (m *Manager) discardBoot(w *store.Workload) {
+	_ = m.rt.Stop(context.Background(), w.ID)
+	m.forget(w.ID)
+	if _, err := m.store.GetWorkload(w.ID); err == nil {
+		return
+	}
+	runtime.RemoveWorkloadMounts(w.DataDir)
+	m.reclaimPath(w.DataDir)
+	projects := filepath.Join(filepath.Clean(m.cfg.DataRoot), "projects") + string(os.PathSeparator)
+	if parent := filepath.Dir(filepath.Clean(w.DataDir)); strings.HasPrefix(parent, projects) {
+		_ = os.Remove(parent) // the project dir, only when now empty
 	}
 }

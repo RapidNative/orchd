@@ -61,6 +61,9 @@ type Manager struct {
 	// provisions holds each in-flight first boot so a delete can cancel it
 	// (provision_cancel.go).
 	provisions map[string]*provisionRun
+	// deleting counts the deletes in progress per workload; a wake or boot that
+	// finishes meanwhile discards its container instead of going live.
+	deleting map[string]int
 	// hosts the reprovision receiver answered 404 for, and when (reprovision.go)
 	unknownHosts map[string]time.Time
 	wakeChecks   map[string]*wakeCheck // project@latest-image -> the wake check asked for it (wake_check.go)
@@ -185,6 +188,7 @@ func New(cfg config.Config, st store.Store, rt runtime.Runtime) *Manager {
 		live:            make(map[string]*liveInstance),
 		refLocks:        make(map[string]*sync.Mutex),
 		provisions:      make(map[string]*provisionRun),
+		deleting:        make(map[string]int),
 		hostLocks:       make(map[string]*sync.Mutex),
 		unknownHosts:    make(map[string]time.Time),
 		wakeChecks:      make(map[string]*wakeCheck),
@@ -1436,19 +1440,8 @@ func (m *Manager) provision(ctx context.Context, workloadID string) {
 		// Deleted mid-boot. docker may have created the container before the
 		// CLI was killed, or the boot may have finished just now: remove it,
 		// and record nothing for a workload that is going away.
-		_ = m.rt.Stop(context.Background(), workloadID)
 		log.Printf("provision %s: cancelled, the workload is being deleted", workloadID)
-		if _, gone := m.store.GetWorkload(workloadID); gone != nil {
-			// The delete gave up waiting for this boot and finished first, and
-			// Create re-made the data dir after it was reclaimed. The delete
-			// normally waits for us and reclaims the dir itself.
-			runtime.RemoveWorkloadMounts(w.DataDir)
-			m.reclaimPath(w.DataDir)
-			projects := filepath.Join(filepath.Clean(m.cfg.DataRoot), "projects") + string(os.PathSeparator)
-			if parent := filepath.Dir(filepath.Clean(w.DataDir)); strings.HasPrefix(parent, projects) {
-				_ = os.Remove(parent) // the project dir, only when now empty
-			}
-		}
+		m.discardBoot(w)
 		return
 	}
 	if err != nil {
@@ -1457,8 +1450,11 @@ func (m *Manager) provision(ctx context.Context, workloadID string) {
 		m.emit("workload.failed", w.ProjectID, workloadID, err.Error())
 		return
 	}
+	if !m.markLiveUnlessDeleted(workloadID, inst.Addr) {
+		m.discardBoot(w)
+		return
+	}
 	_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
-	m.markLive(workloadID, inst.Addr)
 }
 
 // AddRoute attaches an additional hostname to a workload (e.g. a custom domain).
@@ -1547,12 +1543,21 @@ func (m *Manager) EnsureRunning(ctx context.Context, workloadID string) (string,
 		}
 	}
 
+	if m.isDeleting(workloadID) {
+		return "", fmt.Errorf("wake %s: being deleted: %w", workloadID, store.ErrNotFound)
+	}
 	inst, err := m.rt.Start(ctx, m.specFor(w))
 	if err != nil {
 		return "", fmt.Errorf("wake %s: %w", workloadID, err)
 	}
+	// A delete that ran while this wake booted has already stopped the
+	// container it knew about; this one started after (provision_cancel.go).
+	if !m.markLiveUnlessDeleted(workloadID, inst.Addr) {
+		log.Printf("wake %s: deleted while it booted; removing its container", workloadID)
+		m.discardBoot(w)
+		return "", fmt.Errorf("wake %s: deleted while it booted: %w", workloadID, store.ErrNotFound)
+	}
 	_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
-	m.markLive(workloadID, inst.Addr)
 	m.noteProjectActivity(w.ProjectID, true) // refresh LRU clock on wake
 	return inst.Addr, nil
 }
@@ -1683,6 +1688,8 @@ func (m *Manager) DeleteProject(ctx context.Context, projectID string) error {
 	for _, w := range workloads {
 		ids = append(ids, w.ID)
 	}
+	m.markDeleting(ids...)
+	defer m.unmarkDeleting(ids...)
 	m.cancelProvisions(ids...)
 	for _, w := range workloads {
 		_ = m.rt.Stop(ctx, w.ID)
@@ -1716,6 +1723,8 @@ func (m *Manager) DeleteWorkload(ctx context.Context, workloadID string) error {
 	if err != nil {
 		return err
 	}
+	m.markDeleting(workloadID) // a wake that finishes from here on discards its container
+	defer m.unmarkDeleting(workloadID)
 	m.cancelProvisions(workloadID) // before Stop, or a boot in flight starts its container after it
 	_ = m.rt.Stop(ctx, workloadID)
 	m.forget(workloadID)

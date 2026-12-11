@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -217,5 +218,93 @@ func TestProvision_UncancelledBootStillRuns(t *testing.T) {
 		if !m.isLive(id) {
 			t.Fatalf("%s not live", id)
 		}
+	}
+}
+
+func (s *slowBoot) Start(ctx context.Context, spec runtime.Spec) (*runtime.Instance, error) {
+	return s.Create(ctx, spec)
+}
+
+func wakeInBackground(m *Manager, id string) chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.EnsureRunning(context.Background(), id)
+		done <- err
+	}()
+	return done
+}
+
+func putSleepingWorkload(t *testing.T, st store.Store, root, id string) {
+	t.Helper()
+	_ = st.PutProject(&store.Project{ID: "p"})
+	w := &store.Workload{ID: id, ProjectID: "p", Type: runtime.WorkloadRapidNativeDev, State: runtime.StateSuspended, DataDir: filepath.Join(root, "projects", "p", id)}
+	if err := st.PutWorkload(w); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A wake inside rt.Start when the project is deleted used to finish after the
+// delete and leave a running container nothing tracked.
+func TestWakeThatFinishesAfterTheDeleteDiscardsItsContainer(t *testing.T) {
+	rt := newSlowBoot(false) // a wake is not cancellable; it must clean up itself
+	m, st, root := provisionTestManager(t, rt)
+	putSleepingWorkload(t, st, root, "a")
+
+	done := wakeInBackground(m, "a")
+	<-rt.started
+	if err := m.DeleteProject(context.Background(), "p"); err != nil {
+		t.Fatal(err)
+	}
+	close(rt.release)
+	if err := <-done; !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("wake err = %v, want not found", err)
+	}
+	if c := rt.running(); len(c) != 0 {
+		t.Fatalf("containers left: %v", c)
+	}
+	if m.isLive("a") {
+		t.Fatal("deleted workload is live")
+	}
+	if _, err := os.Stat(filepath.Join(root, "projects", "p")); !os.IsNotExist(err) {
+		t.Fatalf("project dir re-created by the wake (err=%v)", err)
+	}
+}
+
+func TestWakeThatFinishesDuringADeleteDiscardsItsContainer(t *testing.T) {
+	rt := newSlowBoot(false)
+	m, st, root := provisionTestManager(t, rt)
+	putSleepingWorkload(t, st, root, "a")
+
+	done := wakeInBackground(m, "a")
+	<-rt.started
+	m.markDeleting("a") // a delete is under way
+	close(rt.release)
+	if err := <-done; !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("wake err = %v, want not found", err)
+	}
+	if c := rt.running(); len(c) != 0 || m.isLive("a") {
+		t.Fatalf("containers %v, live %v", c, m.isLive("a"))
+	}
+	if _, err := os.Stat(filepath.Join(root, "projects", "p", "a")); err != nil {
+		t.Fatalf("the delete owns the data dir until it finishes: %v", err)
+	}
+	m.unmarkDeleting("a")
+	if m.isDeleting("a") {
+		t.Fatal("mark not cleared")
+	}
+}
+
+func TestWakeWithoutADeleteGoesLive(t *testing.T) {
+	rt := newSlowBoot(true)
+	m, st, root := provisionTestManager(t, rt)
+	putSleepingWorkload(t, st, root, "a")
+	done := wakeInBackground(m, "a")
+	<-rt.started
+	close(rt.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !m.isLive("a") {
+		t.Fatal("not live after wake")
 	}
 }
