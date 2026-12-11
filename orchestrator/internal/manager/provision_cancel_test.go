@@ -1,0 +1,221 @@
+package manager
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/tinbase/tinbase-cloud/orchestrator/internal/config"
+	"github.com/tinbase/tinbase-cloud/orchestrator/internal/runtime"
+	"github.com/tinbase/tinbase-cloud/orchestrator/internal/store"
+)
+
+// slowBoot is a runtime whose Create behaves like docker run + wait-ready on a
+// busy box: it makes the data dir and "creates the container" at once, then
+// blocks until released. honorCtx=false models a daemon that ignores the
+// killed CLI and finishes anyway.
+type slowBoot struct {
+	runtime.Runtime
+	honorCtx bool
+	release  chan struct{}
+	started  chan string
+
+	mu         sync.Mutex
+	containers map[string]bool // ref -> container exists
+}
+
+func newSlowBoot(honorCtx bool) *slowBoot {
+	return &slowBoot{
+		Runtime:    runtime.NewMockDriver(),
+		honorCtx:   honorCtx,
+		release:    make(chan struct{}),
+		started:    make(chan string, 16),
+		containers: map[string]bool{},
+	}
+}
+
+func (s *slowBoot) Create(ctx context.Context, spec runtime.Spec) (*runtime.Instance, error) {
+	_ = os.MkdirAll(spec.DataDir, 0o700)
+	s.mu.Lock()
+	s.containers[spec.Ref] = true
+	s.mu.Unlock()
+	s.started <- spec.Ref
+	if s.honorCtx {
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	} else {
+		<-s.release
+	}
+	return &runtime.Instance{Ref: spec.Ref, State: runtime.StateRunning, Addr: "127.0.0.1:1", StartedAt: time.Now()}, nil
+}
+
+func (s *slowBoot) Stop(_ context.Context, ref string) error {
+	s.mu.Lock()
+	delete(s.containers, ref)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *slowBoot) running() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for ref := range s.containers {
+		out = append(out, ref)
+	}
+	return out
+}
+
+func provisionTestManager(t *testing.T, rt runtime.Runtime) (*Manager, store.Store, string) {
+	t.Helper()
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	m := New(config.Config{DataRoot: root}, st, rt)
+	return m, st, root
+}
+
+// registerBooting records project p with workloads a and b and starts their
+// boots, the way CreateProject does.
+func registerBooting(t *testing.T, m *Manager, st store.Store, root string, rt *slowBoot) []*store.Workload {
+	t.Helper()
+	_ = st.PutProject(&store.Project{ID: "p"})
+	var ws []*store.Workload
+	for _, id := range []string{"a", "b"} {
+		w := &store.Workload{ID: id, ProjectID: "p", Type: runtime.WorkloadRapidNativeDev, DataDir: filepath.Join(root, "projects", "p", id)}
+		if err := st.PutWorkload(w); err != nil {
+			t.Fatal(err)
+		}
+		ws = append(ws, w)
+		m.startProvision(id)
+	}
+	for range ws {
+		select {
+		case <-rt.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("boot never started")
+		}
+	}
+	return ws
+}
+
+func waitNoProvisions(t *testing.T, m *Manager) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		m.mu.Lock()
+		n := len(m.provisions)
+		m.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("provisions still registered")
+}
+
+func TestDeleteProject_CancelsBootsInFlight(t *testing.T) {
+	rt := newSlowBoot(true)
+	m, st, root := provisionTestManager(t, rt)
+	registerBooting(t, m, st, root, rt)
+
+	start := time.Now()
+	if err := m.DeleteProject(context.Background(), "p"); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("delete took %s waiting on the boots", d)
+	}
+	close(rt.release) // a late release must change nothing
+	waitNoProvisions(t, m)
+
+	if c := rt.running(); len(c) != 0 {
+		t.Fatalf("containers left after delete: %v", c)
+	}
+	if _, err := os.Stat(filepath.Join(root, "projects", "p")); !os.IsNotExist(err) {
+		t.Fatalf("project dir left after delete (err=%v)", err)
+	}
+	if m.isLive("a") || m.isLive("b") {
+		t.Fatal("a deleted workload is marked live")
+	}
+}
+
+func TestDeleteWorkload_CancelsItsBoot(t *testing.T) {
+	rt := newSlowBoot(true)
+	m, st, root := provisionTestManager(t, rt)
+	registerBooting(t, m, st, root, rt)
+
+	if err := m.DeleteWorkload(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	if c := rt.running(); len(c) != 1 || c[0] != "b" {
+		t.Fatalf("containers after deleting a = %v, want only b still booting", c)
+	}
+	close(rt.release)
+	waitNoProvisions(t, m)
+	if w, err := st.GetWorkload("b"); err != nil || w.State != runtime.StateRunning {
+		t.Fatalf("b should finish booting: %+v %v", w, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "projects", "p", "a")); !os.IsNotExist(err) {
+		t.Fatalf("a's data dir left after delete (err=%v)", err)
+	}
+	if m.isLive("a") {
+		t.Fatal("deleted workload a is marked live")
+	}
+	if c := rt.running(); len(c) != 1 || c[0] != "b" {
+		t.Fatalf("containers after the boots settled = %v, want only b", c)
+	}
+}
+
+// A daemon that ignores the cancelled CLI finishes the boot after the delete
+// gave up waiting: the boot itself must remove its container and data dir.
+func TestDeleteProject_BootThatFinishesAfterTheDeleteCleansUp(t *testing.T) {
+	old := provisionCancelWait
+	provisionCancelWait = 50 * time.Millisecond
+	t.Cleanup(func() { provisionCancelWait = old })
+
+	rt := newSlowBoot(false)
+	m, st, root := provisionTestManager(t, rt)
+	registerBooting(t, m, st, root, rt)
+
+	if err := m.DeleteProject(context.Background(), "p"); err != nil {
+		t.Fatal(err)
+	}
+	close(rt.release) // the boots finish now, after the delete
+	waitNoProvisions(t, m)
+
+	if c := rt.running(); len(c) != 0 {
+		t.Fatalf("containers left after a late boot: %v", c)
+	}
+	if _, err := os.Stat(filepath.Join(root, "projects", "p")); !os.IsNotExist(err) {
+		t.Fatalf("project dir re-created by a late boot (err=%v)", err)
+	}
+	if m.isLive("a") || m.isLive("b") {
+		t.Fatal("a deleted workload is marked live")
+	}
+}
+
+func TestProvision_UncancelledBootStillRuns(t *testing.T) {
+	rt := newSlowBoot(true)
+	m, st, root := provisionTestManager(t, rt)
+	registerBooting(t, m, st, root, rt)
+	close(rt.release)
+	waitNoProvisions(t, m)
+	for _, id := range []string{"a", "b"} {
+		w, err := st.GetWorkload(id)
+		if err != nil || w.State != runtime.StateRunning {
+			t.Fatalf("%s: %+v %v", id, w, err)
+		}
+		if !m.isLive(id) {
+			t.Fatalf("%s not live", id)
+		}
+	}
+}

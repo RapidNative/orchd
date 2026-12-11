@@ -58,6 +58,9 @@ type Manager struct {
 	live      map[string]*liveInstance // workloadID -> running instance
 	refLocks  map[string]*sync.Mutex   // per-workload wake serialization
 	hostLocks map[string]*sync.Mutex   // per-host reprovision-on-miss serialization
+	// provisions holds each in-flight first boot so a delete can cancel it
+	// (provision_cancel.go).
+	provisions map[string]*provisionRun
 	// hosts the reprovision receiver answered 404 for, and when (reprovision.go)
 	unknownHosts map[string]time.Time
 	wakeChecks   map[string]*wakeCheck // project@latest-image -> the wake check asked for it (wake_check.go)
@@ -181,6 +184,7 @@ func New(cfg config.Config, st store.Store, rt runtime.Runtime) *Manager {
 		mem:             events.NewMemorySink(500),
 		live:            make(map[string]*liveInstance),
 		refLocks:        make(map[string]*sync.Mutex),
+		provisions:      make(map[string]*provisionRun),
 		hostLocks:       make(map[string]*sync.Mutex),
 		unknownHosts:    make(map[string]time.Time),
 		wakeChecks:      make(map[string]*wakeCheck),
@@ -1249,7 +1253,7 @@ func (m *Manager) CreateProject(ctx context.Context, name, regionID string, spec
 		created = append(created, w)
 	}
 	for _, w := range created {
-		go m.provision(w.ID)
+		m.startProvision(w.ID)
 	}
 	m.emit("project.created", proj.ID, "", name)
 	return proj, created, nil
@@ -1266,7 +1270,7 @@ func (m *Manager) AddWorkload(ctx context.Context, projectID string, ws Workload
 	// template workspace, an image pull, tinbase initdb) doesn't block the create
 	// call. The workload starts "provisioning" and flips to running/failed; the
 	// admin polls state. Synchronous errors in registration still return.
-	go m.provision(w.ID)
+	m.startProvision(w.ID)
 	return m.store.GetWorkload(w.ID)
 }
 
@@ -1414,16 +1418,39 @@ func (m *Manager) materializeWorkload(w *store.Workload, delta map[string][]byte
 }
 
 // provision boots a freshly-created workload in the background, updating its
-// state to running or failed. Serialized per workload via refLock.
-func (m *Manager) provision(workloadID string) {
+// state to running or failed. Serialized per workload via refLock. ctx is
+// cancelled when the workload is deleted mid-boot (startProvision).
+func (m *Manager) provision(ctx context.Context, workloadID string) {
 	rl := m.refLock(workloadID)
 	rl.Lock()
 	defer rl.Unlock()
+	if ctx.Err() != nil {
+		return // deleted while waiting for the lock
+	}
 	w, err := m.store.GetWorkload(workloadID)
 	if err != nil {
 		return // deleted before provisioning ran
 	}
-	inst, err := m.rt.Create(context.Background(), m.specFor(w))
+	inst, err := m.rt.Create(ctx, m.specFor(w))
+	if ctx.Err() != nil {
+		// Deleted mid-boot. docker may have created the container before the
+		// CLI was killed, or the boot may have finished just now: remove it,
+		// and record nothing for a workload that is going away.
+		_ = m.rt.Stop(context.Background(), workloadID)
+		log.Printf("provision %s: cancelled, the workload is being deleted", workloadID)
+		if _, gone := m.store.GetWorkload(workloadID); gone != nil {
+			// The delete gave up waiting for this boot and finished first, and
+			// Create re-made the data dir after it was reclaimed. The delete
+			// normally waits for us and reclaims the dir itself.
+			runtime.RemoveWorkloadMounts(w.DataDir)
+			m.reclaimPath(w.DataDir)
+			projects := filepath.Join(filepath.Clean(m.cfg.DataRoot), "projects") + string(os.PathSeparator)
+			if parent := filepath.Dir(filepath.Clean(w.DataDir)); strings.HasPrefix(parent, projects) {
+				_ = os.Remove(parent) // the project dir, only when now empty
+			}
+		}
+		return
+	}
 	if err != nil {
 		log.Printf("provision %s: %v", workloadID, err)
 		_ = m.store.SetWorkloadState(workloadID, runtime.StateFailed)
@@ -1650,6 +1677,13 @@ func (m *Manager) DeleteProject(ctx context.Context, projectID string) error {
 		return err
 	}
 	workloads := m.store.ListWorkloads(projectID)
+	// Cancel boots still in flight before Stop, or they start their
+	// containers after it (provision_cancel.go).
+	ids := make([]string, 0, len(workloads))
+	for _, w := range workloads {
+		ids = append(ids, w.ID)
+	}
+	m.cancelProvisions(ids...)
 	for _, w := range workloads {
 		_ = m.rt.Stop(ctx, w.ID)
 		m.forget(w.ID)
@@ -1682,6 +1716,7 @@ func (m *Manager) DeleteWorkload(ctx context.Context, workloadID string) error {
 	if err != nil {
 		return err
 	}
+	m.cancelProvisions(workloadID) // before Stop, or a boot in flight starts its container after it
 	_ = m.rt.Stop(ctx, workloadID)
 	m.forget(workloadID)
 	// Drop driver-side volumes too (the docker deps volume); suspend keeps
