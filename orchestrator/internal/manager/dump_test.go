@@ -626,3 +626,48 @@ func TestEvictionStillWaitsForOtherExportErrors(t *testing.T) {
 		t.Fatal("p was evicted without a backup")
 	}
 }
+
+// A .tinbase/ left root-owned by an older orchd blocked every offline export
+// ("Cannot open: Permission denied") and so every eviction of that project:
+// ensureExportDir must repair an existing dir, not only create a missing one.
+func TestEnsureExportDirRepairsTheOwnerOfAnExistingDir(t *testing.T) {
+	dataDir := t.TempDir()
+	dir := filepath.Join(dataDir, ".tinbase")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	type call struct {
+		path     string
+		uid, gid int
+	}
+	var calls []call
+	oldOwner, oldChown := fileOwner, chownPath
+	t.Cleanup(func() { fileOwner, chownPath = oldOwner, oldChown })
+	owners := map[string][2]int{dataDir: {1000, 1000}, dir: {0, 0}}
+	fileOwner = func(p string) (int, int, bool) {
+		o, ok := owners[p]
+		return o[0], o[1], ok
+	}
+	chownPath = func(p string, uid, gid int) error {
+		calls = append(calls, call{p, uid, gid})
+		owners[p] = [2]int{uid, gid}
+		return nil
+	}
+
+	ensureExportDir(dataDir)
+	if len(calls) != 1 || calls[0] != (call{dir, 1000, 1000}) {
+		t.Fatalf("chown calls = %+v, want .tinbase -> 1000:1000", calls)
+	}
+	ensureExportDir(dataDir) // already right: nothing to do
+	if len(calls) != 1 {
+		t.Fatalf("chowned an already-correct dir: %+v", calls)
+	}
+}
+
+func TestEnsureExportDirCreatesAMissingDir(t *testing.T) {
+	dataDir := t.TempDir()
+	ensureExportDir(dataDir)
+	if fi, err := os.Stat(filepath.Join(dataDir, ".tinbase")); err != nil || !fi.IsDir() {
+		t.Fatalf(".tinbase not created: %v", err)
+	}
+}
