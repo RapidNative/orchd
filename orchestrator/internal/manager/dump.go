@@ -432,3 +432,28 @@ func neverSetUp(man dumpManifest) bool {
 func neverInitialised(err error) bool {
 	return strings.Contains(err.Error(), `database "postgres" does not exist`)
 }
+
+// Boot wait for a database that has a dump to load: a floor well above a plain
+// boot, plus time per MB of archive, capped so a stuck load still fails.
+const (
+	restoreReadyFloor = 5 * time.Minute
+	restoreReadyPerMB = 2 * time.Second
+	restoreReadyCap   = 30 * time.Minute
+)
+
+// restoreReadyTimeout is how long a boot of w may take before it must serve
+// when w has a dump waiting to be loaded; zero when it has none.
+func restoreReadyTimeout(w *store.Workload) time.Duration {
+	if w == nil || w.DataDir == "" {
+		return 0
+	}
+	fi, err := os.Stat(filepath.Join(w.DataDir, dumpRestoreFile))
+	if err != nil || fi.IsDir() {
+		return 0
+	}
+	d := restoreReadyFloor + time.Duration(fi.Size()>>20)*restoreReadyPerMB
+	if d > restoreReadyCap {
+		d = restoreReadyCap
+	}
+	return d
+}
