@@ -2173,7 +2173,7 @@ type RestoreOptions struct {
 // RestoreWorkloadWith restores a backup into a workload, optionally refreshing
 // its files before boot, all under the workload's lock: nothing (file sync,
 // another restore, the reaper) can land between the extract and the boot.
-func (m *Manager) RestoreWorkloadWith(ctx context.Context, workloadID, backupID string, opts RestoreOptions) error {
+func (m *Manager) RestoreWorkloadWith(ctx context.Context, workloadID, backupID string, opts RestoreOptions) (err error) {
 	ctx = context.WithoutCancel(ctx) // restore survives caller cancellation
 	bk := m.backupStore()
 	if bk == nil {
@@ -2186,6 +2186,18 @@ func (m *Manager) RestoreWorkloadWith(ctx context.Context, workloadID, backupID 
 	rl := m.refLock(workloadID)
 	rl.Lock()
 	defer rl.Unlock()
+
+	// Logged at every exit: on 2026-12-11 a failed restore left no trace here,
+	// and the caller's logs had aged out by the time anyone asked why.
+	started := time.Now()
+	log.Printf("restore %s from %s: starting", workloadID, backupID)
+	defer func() {
+		if err != nil {
+			log.Printf("restore %s from %s: FAILED after %s: %v", workloadID, backupID, time.Since(started).Round(time.Second), err)
+			return
+		}
+		log.Printf("restore %s from %s: done in %s", workloadID, backupID, time.Since(started).Round(time.Second))
+	}()
 
 	_ = m.rt.Stop(ctx, workloadID) // remove container so we can replace the volume
 	m.forget(workloadID)
@@ -2485,6 +2497,15 @@ func (m *Manager) specFor(w *store.Workload) runtime.Spec {
 			// its caller) for a quarter of an hour.
 			ready = 120 * time.Second
 		}
+	}
+	// A database booting with a dump to load (a restore, or a restore whose
+	// earlier boot was cut short: tinbase keeps the archive until it loads)
+	// unpacks the archive, loads the SQL and copies every stored file before it
+	// serves. The 90s default is sized for a plain boot: on 2026-12-11 a 227 MB
+	// dump (40s on an idle box) missed it on a busy one, the restore was
+	// reported failed, and the caller put an empty database in its place.
+	if d := restoreReadyTimeout(w); d > 0 {
+		ready = d
 	}
 	mem := w.MemoryMB
 	if floor := m.cfg.ImageMinMemoryMB[image]; mem > 0 && mem < floor {
