@@ -121,6 +121,10 @@ type WorkloadSpec struct {
 	SeedDelta    map[string][]byte // files to overlay on the base at seed (path -> raw bytes)
 	SeedDeleted  []string          // base paths to remove at seed (tombstones)
 	JWTSecret    string            // tinbase types: use this secret instead of minting one
+	// RestoreFile is a fetched dump (see CreateOptions.RestoreBackup) moved into
+	// the workload's data dir before its first boot; RestoreBackup is its id.
+	RestoreFile   string
+	RestoreBackup string
 }
 
 // CreateOptions are what a caller re-creating a project carries over from the
@@ -131,7 +135,18 @@ type CreateOptions struct {
 	// then keeps that one's secret: tokens signed with it (the app's keys, its
 	// users' sessions) stay valid, and its vault, keyed by it, still decrypts.
 	JWTSecret string
+	// RestoreBackup is a dump backup the project's database starts from, in
+	// place of the seed: it is in the data dir before the first boot, tinbase
+	// loads it before it opens the database, and the database is not routed
+	// until that boot answered. A re-created project then never serves an empty
+	// database, which is the gap a restore after create left open: someone
+	// signed up in it, and the restore was refused from then on (2026-12-11).
+	RestoreBackup string
 }
+
+// ErrBadRestoreBackup refuses a create whose restore_backup can't be used. Nothing
+// was created: the caller may create without it and restore afterwards.
+var ErrBadRestoreBackup = errors.New("restore_backup")
 
 // minJWTSecret is the shortest secret accepted from a caller (HS256 keys, as
 // Supabase requires).
@@ -1240,6 +1255,13 @@ func (m *Manager) CreateProject(ctx context.Context, name, regionID string, spec
 	if err != nil {
 		return nil, nil, err
 	}
+	// The backup is fetched before anything is registered, so a backup that
+	// can't be had fails the create cleanly instead of leaving a project behind.
+	cleanup, err := m.fetchRestoreBackup(specs, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer cleanup()
 	if regionID == "" {
 		regionID = m.defaultRegionID()
 	} else if _, err := m.store.GetRegion(regionID); err != nil {
@@ -1391,6 +1413,23 @@ func (m *Manager) registerWorkload(projectID string, ws WorkloadSpec) (*store.Wo
 	// (npm install) stays in the async boot below.
 	m.materializeWorkload(w, ws.SeedDelta, ws.SeedDeleted)
 
+	if ws.RestoreFile != "" {
+		// After the tree, before the boot: tinbase loads it instead of seeding.
+		dst := filepath.Join(w.DataDir, dumpRestoreFile)
+		err := os.MkdirAll(filepath.Dir(dst), 0o755)
+		if err == nil {
+			err = os.Rename(ws.RestoreFile, dst)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: placing %s: %v", ErrBadRestoreBackup, ws.RestoreBackup, err)
+		}
+		w.StartedFrom = ws.RestoreBackup
+		if err := m.store.PutWorkload(w); err != nil {
+			return nil, err
+		}
+		log.Printf("create %s (%s): database starts from %s", wid, proj.Name, ws.RestoreBackup)
+	}
+
 	m.emit("workload.created", proj.ID, wid, ws.Name)
 
 	return m.store.GetWorkload(wid)
@@ -1461,6 +1500,11 @@ func (m *Manager) provision(ctx context.Context, workloadID string) {
 	}
 	if err != nil {
 		log.Printf("provision %s: %v", workloadID, err)
+		if w.StartedFrom != "" {
+			// tinbase refuses to start when the load fails and keeps the archive,
+			// so nothing serves an empty database; the next start tries again.
+			log.Printf("create %s: starting from %s FAILED: %v", workloadID, w.StartedFrom, err)
+		}
 		_ = m.store.SetWorkloadState(workloadID, runtime.StateFailed)
 		m.emit("workload.failed", w.ProjectID, workloadID, err.Error())
 		return
@@ -1470,6 +1514,10 @@ func (m *Manager) provision(ctx context.Context, workloadID string) {
 		return
 	}
 	_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
+	if w.StartedFrom != "" {
+		log.Printf("create %s: started from %s, up %s after create", workloadID, w.StartedFrom, time.Since(w.CreatedAt).Round(time.Second))
+		m.emit("backup.restored", w.ProjectID, workloadID, w.StartedFrom)
+	}
 }
 
 // AddRoute attaches an additional hostname to a workload (e.g. a custom domain).
@@ -2789,4 +2837,60 @@ func newSecret() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+// fetchRestoreBackup downloads opts' RestoreBackup once and hands it to the
+// project's database spec (the first tinbase one). The returned func removes
+// the download if registration never moved it into place.
+func (m *Manager) fetchRestoreBackup(specs []WorkloadSpec, opts []CreateOptions) (func(), error) {
+	id := ""
+	for _, o := range opts {
+		if o.RestoreBackup != "" {
+			id = o.RestoreBackup
+		}
+	}
+	if id == "" {
+		return func() {}, nil
+	}
+	if backup.KindOf(id) != backup.KindDump {
+		return nil, fmt.Errorf("%w: %s is not a dump backup", ErrBadRestoreBackup, id)
+	}
+	bk := m.backupStore()
+	if bk == nil {
+		return nil, fmt.Errorf("%w: backups are not configured", ErrBadRestoreBackup)
+	}
+	target := -1
+	for i := range specs {
+		t := specs[i].Type
+		if p, ok := Catalog[specs[i].Preset]; ok && t == "" {
+			t = p.Type
+		}
+		if t == "" || t == runtime.WorkloadTinbaseProject {
+			target = i
+			break
+		}
+	}
+	if target < 0 {
+		return nil, fmt.Errorf("%w: the project has no database to start from %s", ErrBadRestoreBackup, id)
+	}
+	// Under the data root, so the move into the data dir is a rename.
+	dir := filepath.Join(m.cfg.DataRoot, "restore-at-create")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBadRestoreBackup, err)
+	}
+	ref, err := newRef()
+	if err != nil {
+		return nil, err
+	}
+	file := filepath.Join(dir, ref+".tar.gz")
+	if err := bk.Fetch(id, file); err != nil {
+		_ = os.Remove(file)
+		return nil, fmt.Errorf("%w: fetching %s: %v", ErrBadRestoreBackup, id, err)
+	}
+	if fi, err := os.Stat(file); err != nil || fi.Size() == 0 {
+		_ = os.Remove(file)
+		return nil, fmt.Errorf("%w: %s is empty", ErrBadRestoreBackup, id)
+	}
+	specs[target].RestoreFile, specs[target].RestoreBackup = file, id
+	return func() { _ = os.Remove(file) }, nil
 }
