@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -456,4 +457,76 @@ func restoreReadyTimeout(w *store.Workload) time.Duration {
 		d = restoreReadyCap
 	}
 	return d
+}
+
+// restoredFile records, in a workload's data dir, the restore that last
+// finished there. A wipe (the next restore, a reset) removes it with the rest.
+const restoredFile = ".orchd-restored.json"
+
+// restoreRepeatWindow is how long after a restore finished the same request is
+// taken for the caller's retry of it rather than a new wish to roll back. The
+// caller gives up waiting after 2 minutes and tries again within 10-20.
+const restoreRepeatWindow = time.Hour
+
+type restoredState struct {
+	BackupID string    `json:"backup_id"`
+	Options  string    `json:"options"`
+	At       time.Time `json:"at"`
+}
+
+// restoreOptionsKey fingerprints what a restore lays over the backup, so only
+// the identical request counts as a repeat.
+func restoreOptionsKey(opts RestoreOptions) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "refresh=%v\n", opts.RefreshFiles)
+	paths := make([]string, 0, len(opts.Delta))
+	for p := range opts.Delta {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		sum := sha256.Sum256(opts.Delta[p])
+		fmt.Fprintf(h, "w %s %x\n", p, sum)
+	}
+	deleted := append([]string(nil), opts.Deleted...)
+	sort.Strings(deleted)
+	for _, p := range deleted {
+		fmt.Fprintf(h, "d %s\n", p)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// noteRestored records a finished restore. Best-effort: without the record a
+// repeat of the request simply runs again, as it always did.
+func noteRestored(w *store.Workload, backupID string, opts RestoreOptions, now time.Time) {
+	if w == nil || w.DataDir == "" {
+		return
+	}
+	b, err := json.Marshal(restoredState{BackupID: backupID, Options: restoreOptionsKey(opts), At: now.UTC()})
+	if err != nil {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(w.DataDir, restoredFile), b, 0o600); err != nil {
+		log.Printf("restore %s: recording it: %v", w.ID, err)
+	}
+}
+
+// recentlyRestored reports whether this exact restore (backup and files)
+// finished in w within restoreRepeatWindow, and when.
+func recentlyRestored(w *store.Workload, backupID string, opts RestoreOptions, now time.Time) (time.Time, bool) {
+	if w == nil || w.DataDir == "" {
+		return time.Time{}, false
+	}
+	b, err := os.ReadFile(filepath.Join(w.DataDir, restoredFile))
+	if err != nil {
+		return time.Time{}, false
+	}
+	var st restoredState
+	if json.Unmarshal(b, &st) != nil || st.BackupID != backupID || st.Options != restoreOptionsKey(opts) {
+		return time.Time{}, false
+	}
+	if age := now.Sub(st.At); age < 0 || age > restoreRepeatWindow {
+		return time.Time{}, false
+	}
+	return st.At, true
 }

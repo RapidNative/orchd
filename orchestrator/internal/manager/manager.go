@@ -2168,6 +2168,9 @@ type RestoreOptions struct {
 	RefreshFiles bool
 	Delta        map[string][]byte
 	Deleted      []string
+	// Force runs the restore even when this same restore (backup and files)
+	// finished moments ago; see recentlyRestored.
+	Force bool
 }
 
 // RestoreWorkloadWith restores a backup into a workload, optionally refreshing
@@ -2186,6 +2189,19 @@ func (m *Manager) RestoreWorkloadWith(ctx context.Context, workloadID, backupID 
 	rl := m.refLock(workloadID)
 	rl.Lock()
 	defer rl.Unlock()
+
+	// The same restore asked for again shortly after it finished: the caller
+	// stopped waiting (its HTTP timeout is shorter than a large restore's boot)
+	// and is retrying. Running it again would wipe whatever the app has written
+	// to the restored database since, so it is answered as done.
+	if at, ok := recentlyRestored(w, backupID, opts, time.Now()); ok && !opts.Force {
+		if st, _ := m.rt.Status(ctx, workloadID); st != runtime.StateFailed {
+			if cur, gerr := m.store.GetWorkload(workloadID); gerr == nil && cur.State != runtime.StateFailed {
+				log.Printf("restore %s from %s: already restored %s ago, nothing to do", workloadID, backupID, time.Since(at).Round(time.Second))
+				return nil
+			}
+		}
+	}
 
 	// Logged at every exit: on 2026-12-11 a failed restore left no trace here,
 	// and the caller's logs had aged out by the time anyone asked why.
@@ -2233,6 +2249,7 @@ func (m *Manager) RestoreWorkloadWith(ctx context.Context, workloadID, backupID 
 		return fmt.Errorf("boot after restore %s: deleted while it booted: %w", workloadID, store.ErrNotFound)
 	}
 	_ = m.store.SetWorkloadState(workloadID, runtime.StateRunning)
+	noteRestored(w, backupID, opts, time.Now())
 	m.emit("backup.restored", w.ProjectID, workloadID, backupID)
 	return nil
 }

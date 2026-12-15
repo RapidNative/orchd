@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/tinbase/tinbase-cloud/orchestrator/internal/runtime"
@@ -88,18 +89,24 @@ func (m *Manager) ReapLRU(ctx context.Context) {
 		len(projects), keep, len(victims), m.cfg.LRUBatch)
 	for _, id := range victims {
 		la := time.Time{}
+		name := ""
 		if p, err := m.store.GetProject(id); err == nil {
 			la = m.projectLastActive(p)
+			name = p.Name
 		}
 		if err := m.backupBeforeEvict(ctx, id); err != nil {
 			log.Printf("lru: evict %s skipped, its backup failed: %v", id, err)
 			continue
 		}
+		kept := m.evictionRecord(id) // read before the delete removes the workloads
 		if err := m.DeleteProject(ctx, id); err != nil {
 			log.Printf("lru: evict %s failed: %v", id, err)
 			continue
 		}
-		log.Printf("lru: evicted %s (last active %s)", id, la.Format(time.RFC3339))
+		// Name and databases are logged so the backup that holds an evicted
+		// project's data can be found from the journal alone (2026-12-15: it
+		// took a search through 959 backups to tie them back to projects).
+		log.Printf("lru: evicted %s (last active %s) name=%s %s", id, la.Format(time.RFC3339), name, kept)
 	}
 }
 
@@ -173,4 +180,24 @@ func (m *Manager) RunEvictionReaper(ctx context.Context) {
 			m.ReapLRU(ctx)
 		}
 	}
+}
+
+// evictionRecord lists a project's dump-backed workloads with the backup that
+// holds each one's data ("none" when it was pristine and nothing was stored).
+func (m *Manager) evictionRecord(projectID string) string {
+	var parts []string
+	for _, w := range m.store.ListWorkloads(projectID) {
+		if !m.dumps(w.Type) {
+			continue
+		}
+		backupID := "none"
+		if st, err := readDumpState(w); err == nil && st.BackupID != "" {
+			backupID = st.BackupID
+		}
+		parts = append(parts, fmt.Sprintf("db=%s backup=%s", w.ID, backupID))
+	}
+	if len(parts) == 0 {
+		return "db=none"
+	}
+	return strings.Join(parts, " ")
 }
