@@ -739,6 +739,7 @@ func (a *API) restoreWorkload(w http.ResponseWriter, r *http.Request) {
 		Delta        map[string]string `json:"delta,omitempty"`
 		DeltaB64     map[string]string `json:"delta_b64,omitempty"`
 		Deleted      []string          `json:"deleted,omitempty"`
+		Force        bool              `json:"force,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.BackupID == "" {
 		writeErr(w, http.StatusBadRequest, errors.New("backup_id required"))
@@ -749,7 +750,7 @@ func (a *API) restoreWorkload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	opts := manager.RestoreOptions{RefreshFiles: body.RefreshFiles, Delta: delta, Deleted: body.Deleted}
+	opts := manager.RestoreOptions{RefreshFiles: body.RefreshFiles, Delta: delta, Deleted: body.Deleted, Force: body.Force}
 	if err := a.mgr.RestoreWorkloadWith(r.Context(), r.PathValue("id"), body.BackupID, opts); err != nil {
 		a.writeBackupErr(w, err)
 		return
