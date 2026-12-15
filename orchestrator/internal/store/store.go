@@ -159,7 +159,11 @@ type Workload struct {
 	JWTSecret string               `json:"jwt_secret,omitempty"`
 	AnonKey   string               `json:"anon_key,omitempty"`
 	SvcKey    string               `json:"service_role_key,omitempty"`
-	CreatedAt time.Time            `json:"created_at"`
+	// StartedFrom is the dump backup this database was created from (a
+	// re-created project; manager.CreateOptions.RestoreBackup). It is loaded on
+	// the first boot, so a workload that reached running holds that data.
+	StartedFrom string    `json:"started_from,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // BackupTarget configures where backups are stored. Type "local" uses the

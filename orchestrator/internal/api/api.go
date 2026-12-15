@@ -312,11 +312,14 @@ func (a *API) createProject(w http.ResponseWriter, r *http.Request) {
 		// The database's JWT secret, when re-creating a project whose dump will
 		// be restored into it (see manager.CreateOptions). Empty mints one.
 		JWTSecret string `json:"jwt_secret,omitempty"`
+		// A dump backup the database starts from instead of the seed (see
+		// manager.CreateOptions). 422 when it can't be used; nothing is created.
+		RestoreBackup string `json:"restore_backup,omitempty"`
 	}
 	if r.ContentLength > 0 {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 	}
-	opts := manager.CreateOptions{JWTSecret: body.JWTSecret}
+	opts := manager.CreateOptions{JWTSecret: body.JWTSecret, RestoreBackup: body.RestoreBackup}
 	// Named projects are unique, enforced here because this is the only create
 	// entry point. Callers use the name as their own foreign key (one project
 	// per app), and clients running on several instances race their
@@ -361,6 +364,10 @@ func (a *API) createProject(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, manager.ErrBadJWTSecret) {
 		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if errors.Is(err, manager.ErrBadRestoreBackup) && proj == nil {
+		writeErr(w, http.StatusUnprocessableEntity, err)
 		return
 	}
 	if err != nil {
@@ -683,6 +690,9 @@ func (a *API) info(w http.ResponseWriter, r *http.Request) {
 		"presets":          presetNames(),
 		// POST /v1/workloads/{id}/restore takes refresh_files/delta/deleted.
 		"restore_with_files": true,
+		// POST /v1/projects takes restore_backup: the database starts from that
+		// dump on its first boot; workloads report it as started_from.
+		"restore_at_create": true,
 		// /v1/workloads/{id}/proxy/...: requests to a workload that never wake
 		// it or count as its use.
 		"workload_proxy": true,
