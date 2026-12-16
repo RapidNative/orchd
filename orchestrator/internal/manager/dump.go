@@ -196,11 +196,46 @@ func readDumpManifest(file string) (dumpManifest, error) {
 	}
 }
 
+// Time an export may take: a floor, plus time per MB in the data dir, capped so
+// a stuck export still ends. It was a flat 10 minutes; a 419 MB dump took 357 s
+// to export on the previews box (about 0.85 s per MB), and on 2026-12-16 the
+// export of a database holding 1.2 GB was killed at the 10 minute mark, so
+// nothing over about 700 MB could be backed up at all.
+const (
+	exportFloor = 10 * time.Minute
+	exportPerMB = 2 * time.Second
+	exportCap   = 2 * time.Hour
+)
+
+func exportTimeout(w *store.Workload) time.Duration {
+	if w == nil || w.DataDir == "" {
+		return exportFloor
+	}
+	var bytes int64
+	_ = filepath.WalkDir(w.DataDir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if fi, ierr := d.Info(); ierr == nil && fi.Mode().IsRegular() {
+			bytes += fi.Size()
+		}
+		return nil
+	})
+	d := time.Duration(bytes>>20) * exportPerMB
+	if d < exportFloor {
+		return exportFloor
+	}
+	if d > exportCap {
+		return exportCap
+	}
+	return d
+}
+
 // exportDump runs `tinbase db export` over the workload's database and returns
 // the archive's host path and manifest: inside its container when running, else
 // offline (see offliner). The caller removes the file and holds the refLock.
 func (m *Manager) exportDump(ctx context.Context, w *store.Workload, running bool) (string, dumpManifest, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, exportTimeout(w))
 	defer cancel()
 	host := filepath.Join(w.DataDir, dumpExportFile)
 	_ = os.Remove(host)
