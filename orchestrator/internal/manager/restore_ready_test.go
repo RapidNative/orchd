@@ -41,6 +41,11 @@ func TestRestoreReadyTimeoutScalesWithTheDump(t *testing.T) {
 	if got, want := restoreReadyTimeout(w), restoreReadyFloor+227*restoreReadyPerMB; got != want {
 		t.Fatalf("227 MB dump: want %s, got %s", want, got)
 	}
+	// Measured on the box: about 1.7 s per MB. A 2 GB dump must get at least that.
+	write(2 << 30)
+	if got, need := restoreReadyTimeout(w), 2048*1700*time.Millisecond; got < need {
+		t.Fatalf("2 GB dump: waits %s, loading takes about %s", got, need)
+	}
 	write(100 << 30)
 	if got := restoreReadyTimeout(w); got != restoreReadyCap {
 		t.Fatalf("huge dump: want the cap %s, got %s", restoreReadyCap, got)

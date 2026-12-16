@@ -436,10 +436,15 @@ func neverInitialised(err error) bool {
 
 // Boot wait for a database that has a dump to load: a floor well above a plain
 // boot, plus time per MB of archive, capped so a stuck load still fails.
+//
+// A 419 MB dump (mostly storage files) loaded in 11m14s on the previews box on
+// 2026-12-15, about 1.7 s per MB. With the cap at 30 minutes every dump over
+// about 1 GB would have missed its window on each try; at 2 hours the per-MB
+// allowance holds up to about 3.4 GB.
 const (
 	restoreReadyFloor = 5 * time.Minute
 	restoreReadyPerMB = 2 * time.Second
-	restoreReadyCap   = 30 * time.Minute
+	restoreReadyCap   = 2 * time.Hour
 )
 
 // restoreReadyTimeout is how long a boot of w may take before it must serve
