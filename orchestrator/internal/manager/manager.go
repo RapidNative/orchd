@@ -1582,6 +1582,23 @@ func (m *Manager) ResolveKey(key string) (*store.Workload, error) {
 
 // EnsureRunning returns the address to proxy to for a workload, waking a
 // suspended/stopped one on demand. The gateway hot path.
+// ErrBackupNotLoaded: the database failed while loading the backup it was
+// given, and that backup is still in its data dir. A request does not boot it
+// again: the boot would only repeat the load, for the whole restore wait, while
+// holding the lock a restore needs. On 2026-12-16 a stack created from a
+// truncated backup was booted five minutes at a time by each queued request,
+// and the restore sent to repair it waited 15 minutes and gave up. A restore
+// or a reset replaces the data dir and boots it themselves.
+var ErrBackupNotLoaded = errors.New("its backup failed to load; restore or reset it")
+
+func backupNotLoaded(w *store.Workload) bool {
+	if w == nil || w.State != runtime.StateFailed || w.DataDir == "" {
+		return false
+	}
+	fi, err := os.Stat(filepath.Join(w.DataDir, dumpRestoreFile))
+	return err == nil && !fi.IsDir()
+}
+
 func (m *Manager) EnsureRunning(ctx context.Context, workloadID string) (string, error) {
 	// The gateway passes the request context; a canceled proxy request must
 	// not abort the wake it triggered (the next request needs that instance).
@@ -1608,6 +1625,14 @@ func (m *Manager) EnsureRunning(ctx context.Context, workloadID string) (string,
 
 	if m.isDeleting(workloadID) {
 		return "", fmt.Errorf("wake %s: being deleted: %w", workloadID, store.ErrNotFound)
+	}
+	// Read again under the lock: this request may have queued behind the boot
+	// that just failed.
+	if cur, gerr := m.store.GetWorkload(workloadID); gerr == nil {
+		w = cur
+	}
+	if backupNotLoaded(w) {
+		return "", fmt.Errorf("wake %s: %w", workloadID, ErrBackupNotLoaded)
 	}
 	inst, err := m.rt.Start(ctx, m.specFor(w))
 	if err != nil {
