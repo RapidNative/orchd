@@ -693,6 +693,10 @@ func (a *API) info(w http.ResponseWriter, r *http.Request) {
 		// POST /v1/projects takes restore_backup: the database starts from that
 		// dump on its first boot; workloads report it as started_from.
 		"restore_at_create": true,
+		// A database is in state provisioning while a restore loads, and failed
+		// only once it failed (before, the old state stood for the whole load);
+		// started_from names the backup it was last loaded from.
+		"restore_sets_state": true,
 		// /v1/workloads/{id}/proxy/...: requests to a workload that never wake
 		// it or count as its use.
 		"workload_proxy": true,

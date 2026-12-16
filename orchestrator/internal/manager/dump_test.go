@@ -32,6 +32,7 @@ type dumpRT struct {
 	exports  int
 	failExec bool
 	starts   int
+	onStart  func(ref string) error // runs before a start; an error fails it
 	// offline exports, of a stopped database in a one-off container
 	offline     int
 	failOffline bool
@@ -67,6 +68,11 @@ func (r *dumpRT) Suspend(_ context.Context, id string) error {
 }
 
 func (r *dumpRT) Start(_ context.Context, spec runtime.Spec) (*runtime.Instance, error) {
+	if r.onStart != nil {
+		if err := r.onStart(spec.Ref); err != nil {
+			return nil, err
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.state[spec.Ref] = runtime.StateRunning

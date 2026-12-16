@@ -2192,6 +2192,7 @@ func (m *Manager) ResetWorkload(ctx context.Context, workloadID string, delta ma
 	_ = m.rt.Stop(ctx, workloadID) // remove container so we can replace the volume
 	m.forget(workloadID)
 
+	_ = m.store.SetWorkloadSource(workloadID, "")
 	m.reclaimPath(w.DataDir) // wipe current data (guarded within the data root)
 	if err := os.MkdirAll(w.DataDir, 0o700); err != nil {
 		return err
@@ -2290,9 +2291,16 @@ func (m *Manager) RestoreWorkloadWith(ctx context.Context, workloadID, backupID 
 
 	_ = m.rt.Stop(ctx, workloadID) // remove container so we can replace the volume
 	m.forget(workloadID)
+	// The state from before would stand for the whole load, minutes for a large
+	// backup. A caller that stopped waiting has to tell "still loading" from
+	// "failed" by it (the website counts and reports failed restores).
+	// The backup is recorded too, so that caller can tell its restore went
+	// through: a running database with this source holds it.
+	_ = m.store.SetWorkloadSource(workloadID, backupID)
 
 	m.reclaimPath(w.DataDir) // wipe current data (guarded within the data root)
 	if err := os.MkdirAll(w.DataDir, 0o700); err != nil {
+		_ = m.store.SetWorkloadState(workloadID, runtime.StateFailed)
 		return err
 	}
 	if backup.KindOf(backupID) == backup.KindDump {

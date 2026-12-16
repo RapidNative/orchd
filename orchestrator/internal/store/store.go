@@ -37,6 +37,9 @@ type Store interface {
 	GetWorkload(id string) (*Workload, error)
 	ListWorkloads(projectID string) []*Workload
 	SetWorkloadState(id string, state runtime.State) error
+	// SetWorkloadSource records the backup a database's volume is being loaded
+	// from ("" for the seed) and puts it in state provisioning.
+	SetWorkloadSource(id, backupID string) error
 	DeleteWorkload(id string) error
 
 	PutRoute(*Route) error
@@ -159,9 +162,10 @@ type Workload struct {
 	JWTSecret string               `json:"jwt_secret,omitempty"`
 	AnonKey   string               `json:"anon_key,omitempty"`
 	SvcKey    string               `json:"service_role_key,omitempty"`
-	// StartedFrom is the dump backup this database was created from (a
-	// re-created project; manager.CreateOptions.RestoreBackup). It is loaded on
-	// the first boot, so a workload that reached running holds that data.
+	// StartedFrom is the backup this database's volume was last loaded from: at
+	// create (manager.CreateOptions.RestoreBackup) or by a restore. It is loaded
+	// on the first boot, and the boot fails when the load does, so a workload
+	// that reached running holds that data. Empty when it started from the seed.
 	StartedFrom string    `json:"started_from,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 }
@@ -537,6 +541,18 @@ func (s *memStore) SetWorkloadState(id string, state runtime.State) error {
 		return ErrNotFound
 	}
 	w.State = state
+	return s.flushLocked()
+}
+
+func (s *memStore) SetWorkloadSource(id, backupID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w, ok := s.workloads[id]
+	if !ok {
+		return ErrNotFound
+	}
+	w.StartedFrom = backupID
+	w.State = runtime.StateProvisioning
 	return s.flushLocked()
 }
 
