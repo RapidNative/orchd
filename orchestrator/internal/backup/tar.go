@@ -3,7 +3,6 @@ package backup
 import (
 	"archive/tar"
 	"compress/gzip"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -87,7 +86,8 @@ func writeTarGz(w io.Writer, srcDir string, exclude []string) error {
 	return gz.Close()
 }
 
-// extractTarGz extracts a tar+gzip archive into destDir, rejecting path traversal.
+// extractTarGz extracts a tar+gzip archive into destDir. Every write goes through
+// os.Root: destDir can hold symlinks a workload made, and none may lead out of it.
 func extractTarGz(r io.Reader, destDir string) error {
 	gz, err := gzip.NewReader(r)
 	if err != nil {
@@ -96,7 +96,14 @@ func extractTarGz(r io.Reader, destDir string) error {
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 
-	root := filepath.Clean(destDir)
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(destDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -105,30 +112,33 @@ func extractTarGz(r io.Reader, destDir string) error {
 		if err != nil {
 			return err
 		}
-		target := filepath.Join(root, filepath.Clean("/"+hdr.Name))
-		if target != root && !strings.HasPrefix(target, root+string(os.PathSeparator)) {
-			return fmt.Errorf("unsafe path in archive: %q", hdr.Name)
+		target := strings.TrimPrefix(filepath.Clean("/"+hdr.Name), "/")
+		if target == "" {
+			continue
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, os.FileMode(hdr.Mode)); err != nil {
+			if err := root.MkdirAll(target, os.FileMode(hdr.Mode).Perm()); err != nil {
 				return err
 			}
-			_ = os.Chown(target, hdr.Uid, hdr.Gid)
+			_ = root.Chown(target, hdr.Uid, hdr.Gid)
 		case tar.TypeSymlink:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
-			_ = os.Remove(target)
-			if err := os.Symlink(hdr.Linkname, target); err != nil {
+			_ = root.Remove(target)
+			if err := root.Symlink(hdr.Linkname, target); err != nil {
 				return err
 			}
-			_ = os.Lchown(target, hdr.Uid, hdr.Gid)
+			_ = root.Lchown(target, hdr.Uid, hdr.Gid)
 		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode))
+			if fi, err := root.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				_ = root.Remove(target) // replace a link in the file's place, never write through it
+			}
+			f, err := root.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode).Perm())
 			if err != nil {
 				return err
 			}
@@ -139,7 +149,7 @@ func extractTarGz(r io.Reader, destDir string) error {
 			}
 			// Preserve ownership (tinbase runs as uid 1000 in-container). Best
 			// effort: chown needs root, which orchd has on the box; ignored locally.
-			_ = os.Chown(target, hdr.Uid, hdr.Gid)
+			_ = root.Chown(target, hdr.Uid, hdr.Gid)
 		}
 	}
 }

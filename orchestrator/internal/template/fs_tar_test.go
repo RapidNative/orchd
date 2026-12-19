@@ -1,10 +1,11 @@
 package template
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -65,17 +66,36 @@ func TestBundleThenMaterializeFromTar(t *testing.T) {
 	}
 }
 
-// TestUntarRejectsTraversal ensures a hostile tar entry can't escape destDir.
-// safeJoin neutralizes "../" by cleaning the path against "/", so the entry lands
-// inside destDir rather than escaping it.
+// TestUntarRejectsTraversal ensures a hostile tar entry can't escape destDir:
+// "../" stops at the root, so the entry lands inside destDir.
 func TestUntarRejectsTraversal(t *testing.T) {
-	root := t.TempDir()
-	got := safeJoin(root, "../../escape")
-	if got == "" {
-		return // rejected outright is also acceptable
+	base := t.TempDir()
+	tgz := filepath.Join(base, "evil.tar.gz")
+	f, err := os.Create(tgz)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.HasPrefix(got, root+string(os.PathSeparator)) && got != root {
-		t.Fatalf("safeJoin escaped root: %q not under %q", got, root)
+	gz := gzip.NewWriter(f)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: "../../escape", Mode: 0o644, Size: 1, Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	tw.Close()
+	gz.Close()
+	f.Close()
+
+	dest := filepath.Join(base, "a", "b")
+	if err := Untar(tgz, dest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "escape")); err != nil {
+		t.Errorf("entry should land inside the destination: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "escape")); !os.IsNotExist(err) {
+		t.Errorf("entry escaped the destination")
 	}
 }
 
