@@ -3,6 +3,8 @@ package template
 import (
 	"archive/tar"
 	"compress/gzip"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -22,16 +24,6 @@ func skipSet(extra []string) map[string]bool {
 	return s
 }
 
-// safeJoin joins rel onto root, refusing paths that escape root. Returns "" if
-// the result would traverse outside.
-func safeJoin(root, rel string) string {
-	p := filepath.Join(root, filepath.Clean("/"+rel))
-	if p != root && !strings.HasPrefix(p, root+string(os.PathSeparator)) {
-		return ""
-	}
-	return p
-}
-
 // Materialize builds a workload's working tree: copy the base (minus skipped
 // dirs), then apply the delta (write files, remove tombstones). This is the
 // base + delta the project runs from. Delta contents are raw bytes so binary
@@ -44,26 +36,100 @@ func Materialize(baseDir, destDir string, exclude []string, delta map[string][]b
 }
 
 // applyDelta overlays delta files onto a materialized tree and removes
-// tombstoned paths (path-traversal safe; unsafe paths are skipped).
+// tombstoned paths. Unsafe paths are skipped: ones that climb out of the tree,
+// and ones a symlink in the tree would lead out of it.
 func applyDelta(destDir string, delta map[string][]byte, deleted []string) error {
+	root, err := os.OpenRoot(destDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	for path, content := range delta {
-		p := safeJoin(destDir, path)
-		if p == "" {
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(p, content, 0o644); err != nil {
+		if err := writeIn(root, path, content); err != nil && !errors.Is(err, errOutside) {
 			return err
 		}
 	}
 	for _, path := range deleted {
-		if p := safeJoin(destDir, path); p != "" {
-			_ = os.RemoveAll(p)
-		}
+		_ = removeIn(root, path)
 	}
 	return nil
+}
+
+// errOutside reports a path that would land outside the workload's tree.
+var errOutside = errors.New("path leaves the workload's tree")
+
+// relIn turns a caller's path into one relative to the root ("" for the root
+// itself). Climbing out is impossible: ".." stops at the root.
+func relIn(rel string) string {
+	return strings.TrimPrefix(filepath.Clean("/"+rel), "/")
+}
+
+// leavesRoot reports whether a symlink on rel's path (any parent, or rel itself)
+// resolves outside the root. os.Root refuses these too; this only tells that
+// refusal apart from an ordinary I/O error.
+func leavesRoot(root *os.Root, rel string) bool {
+	base, err := filepath.EvalSymlinks(root.Name())
+	if err != nil {
+		return true
+	}
+	p := base
+	for _, part := range strings.Split(rel, "/") {
+		p = filepath.Join(p, part)
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return false // nothing further exists
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		real, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return true // dangling: its target can't be shown to be inside
+		}
+		if real != base && !strings.HasPrefix(real, base+string(os.PathSeparator)) {
+			return true
+		}
+		p = real
+	}
+	return false
+}
+
+// writeIn writes a file under root, creating parents. The workload can plant
+// symlinks in its own tree, so the write goes through os.Root, which never
+// follows one out, even if it is swapped in mid-write.
+func writeIn(root *os.Root, rel string, content []byte) error {
+	rel = relIn(rel)
+	if rel == "" {
+		return os.ErrPermission
+	}
+	err := root.MkdirAll(filepath.Dir(rel), 0o755)
+	if err == nil {
+		err = root.WriteFile(rel, content, 0o644)
+	}
+	if err != nil && leavesRoot(root, rel) {
+		return fmt.Errorf("%q: %w", rel, errOutside)
+	}
+	return err
+}
+
+// createIn opens a file under root for writing. A symlink already in its place is
+// replaced, not followed.
+func createIn(root *os.Root, rel string, mode os.FileMode) (*os.File, error) {
+	if fi, err := root.Lstat(rel); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if err := root.Remove(rel); err != nil {
+			return nil, err
+		}
+	}
+	return root.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode.Perm())
+}
+
+// removeIn removes a file or dir under root. A symlink is removed, not followed.
+func removeIn(root *os.Root, rel string) error {
+	rel = relIn(rel)
+	if rel == "" {
+		return os.ErrPermission
+	}
+	return root.RemoveAll(rel)
 }
 
 // ListFiles returns the base's file paths (relative, sorted), skipping excluded
@@ -89,34 +155,38 @@ func ListFiles(baseDir string, exclude []string) ([]string, error) {
 	return out, err
 }
 
-// ReadFile reads a single base file (path-traversal safe).
+// ReadFile reads a single file under baseDir, never one outside it.
 func ReadFile(baseDir, rel string) ([]byte, error) {
-	p := safeJoin(baseDir, rel)
-	if p == "" {
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	rel = relIn(rel)
+	if rel == "" {
 		return nil, os.ErrNotExist
 	}
-	return os.ReadFile(p)
+	return root.ReadFile(rel)
 }
 
-// WriteFile writes a file under baseDir (creating parents; path-traversal safe).
+// WriteFile writes a file under baseDir (creating parents), never outside it.
 func WriteFile(baseDir, rel string, content []byte) error {
-	p := safeJoin(baseDir, rel)
-	if p == "" {
-		return os.ErrPermission
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
 		return err
 	}
-	return os.WriteFile(p, content, 0o644)
+	defer root.Close()
+	return writeIn(root, rel, content)
 }
 
-// DeleteFile removes a file/dir under baseDir (path-traversal safe).
+// DeleteFile removes a file/dir under baseDir, never outside it.
 func DeleteFile(baseDir, rel string) error {
-	p := safeJoin(baseDir, rel)
-	if p == "" {
-		return os.ErrPermission
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		return err
 	}
-	return os.RemoveAll(p)
+	defer root.Close()
+	return removeIn(root, rel)
 }
 
 // Bundle writes a tar.gz of the base (minus excluded dirs) — for the browser to
@@ -189,6 +259,14 @@ func Untar(tarPath, destDir string) error {
 		return err
 	}
 	defer gz.Close()
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(destDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	tr := tar.NewReader(gz)
 	for {
 		hdr, err := tr.Next()
@@ -198,20 +276,20 @@ func Untar(tarPath, destDir string) error {
 		if err != nil {
 			return err
 		}
-		p := safeJoin(destDir, hdr.Name)
+		p := relIn(hdr.Name)
 		if p == "" {
 			continue
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(p, 0o755); err != nil {
+			if err := root.MkdirAll(p, 0o755); err != nil {
 				return err
 			}
 		default:
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			if err := root.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 				return err
 			}
-			out, err := os.OpenFile(p, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode))
+			out, err := createIn(root, p, os.FileMode(hdr.Mode))
 			if err != nil {
 				return err
 			}
@@ -226,6 +304,14 @@ func Untar(tarPath, destDir string) error {
 
 // copyTree recursively copies src to dst, skipping directories named in skip.
 func copyTree(src, dst string, skip map[string]bool) error {
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dst)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	return filepath.WalkDir(src, func(p string, de os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -235,7 +321,7 @@ func copyTree(src, dst string, skip map[string]bool) error {
 			if rel != "." && skip[de.Name()] {
 				return filepath.SkipDir
 			}
-			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
+			return root.MkdirAll(rel, 0o755)
 		}
 		if skip[de.Name()] {
 			return nil
@@ -246,10 +332,10 @@ func copyTree(src, dst string, skip map[string]bool) error {
 		}
 		defer in.Close()
 		info, _ := in.Stat()
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(dst, rel)), 0o755); err != nil {
+		if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
 			return err
 		}
-		out, err := os.OpenFile(filepath.Join(dst, rel), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode())
+		out, err := createIn(root, rel, info.Mode())
 		if err != nil {
 			return err
 		}
